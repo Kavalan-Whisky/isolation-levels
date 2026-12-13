@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>交易隔離等級與異常 Isolation Levels</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#0c1a1a;color:#e0f2f1;line-height:1.55}
+header,main,footer{max-width:1100px;margin:auto;padding:16px}h1{font-size:1.6rem}.sub,.note{color:#94a3b8}
+.card{background:#122626;border:1px solid #1f4d4d;border-radius:14px;padding:16px;margin:14px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+label{font-size:.85rem;display:block}select,textarea{width:100%;margin-top:4px;padding:9px;border-radius:8px;border:1px solid #2a6b6b;background:#0c1a1a;color:#e0f2f1;font-size:1rem}
+textarea{font-family:ui-monospace,monospace}button{background:#0d9488;color:#fff;border:0;border-radius:10px;padding:11px 16px;font-size:1rem;cursor:pointer;min-height:48px;margin:4px 4px 4px 0}
+button.alt{background:#1f4d4d}table{width:100%;border-collapse:collapse}th,td{padding:7px;border-bottom:1px solid #1f4d4d;text-align:left}
+.log{font-family:ui-monospace,monospace;font-size:.86rem;white-space:pre-wrap;background:#081414;border-radius:10px;padding:12px;max-height:380px;overflow:auto}
+.flag{display:inline-block;padding:6px 12px;border-radius:999px;margin:4px;background:#1f4d4d;color:#94a3b8}
+.flag.on{background:#b91c1c;color:#fff;font-weight:700}.flag.prevented{background:#166534;color:#fff}
+.dirty{color:#fbbf24}footer{color:#94a3b8;font-size:.82rem}
+</style>
+</head>
+<body>
+<header><h1>🔒 交易隔離等級與異常</h1><p class="sub">兩個並行交易、逐步交錯執行、真實版本儲存 + X 鎖 + MVCC 快照引擎。切換隔離等級，看髒讀／不可重複讀／幻讀／遺失更新／寫偏斜何時發生、何時被擋下。</p></header>
+<main>
+<section class="card"><div class="grid">
+<label>情境預設<select id="preset"></select></label>
+<label>隔離等級<select id="level">
+<option value="RU">Read Uncommitted（讀未提交）</option>
+<option value="RC">Read Committed（讀已提交）</option>
+<option value="RR">Repeatable Read（可重複讀，MVCC 快照）</option>
+<option value="SER">Serializable（可序列化，快照+驗證）</option></select></label>
+</div>
+<p class="note" id="presetDesc"></p>
+<label>交錯步驟（可編輯，一行一步：<code>T1 read A</code>、<code>T2 write A 80</code>、<code>T1 scan &gt;=50</code>、<code>T2 insert D 60</code>、<code>T1 commit</code> / <code>abort</code> / <code>begin</code>）
+<textarea id="steps" rows="10"></textarea></label>
+<p><button id="reset">↺ 重置</button><button id="step">逐步執行 +1</button><button id="runAll">▶ 全部執行</button>
+<button id="compare" class="alt">四個等級並排比較此情境</button></p>
+<div id="compareOut"></div></section>
+<section class="card"><h2>異常偵測器（由執行紀錄推導，非預設標籤）</h2><div id="flags"></div>
+<p class="note" id="verdict"></p></section>
+<div class="grid">
+<section class="card"><h2>資料表 accounts</h2><table id="tbl"><thead><tr><th>列</th><th>已提交值</th><th>未提交值</th></tr></thead><tbody></tbody></table>
+<h3>鎖（X 鎖，持有至 commit/abort）</h3><div id="locks" class="note"></div>
+<h3>交易狀態</h3><div id="txs" class="note"></div></section>
+<section class="card"><h2>執行紀錄</h2><div class="log" id="log"></div></section>
+</div>
+<section class="card"><h2>模型說明（誠實標示簡化）</h2><ul class="note">
+<li><b>RU</b>：讀最新版本（含未提交）→ 可能髒讀。寫入仍取 X 鎖（真實 DB 多半如此）。</li>
+<li><b>RC</b>：每次讀看最新「已提交」版本（MVCC 式，不被寫鎖擋）；寫入取 X 鎖，被擋步驟排隊等待。</li>
+<li><b>RR</b>：交易開始時 MVCC 快照，讀/掃描只看快照+自己的寫入；若寫入的列已被他人在快照後提交修改 → 寫衝突中止（first-committer-wins，近 PostgreSQL RR）。InnoDB RR 改用記錄鎖+間隙鎖，行為近似但機制不同。</li>
+<li><b>Serializable</b>：RR 快照 + commit 時驗證：讀集合（含掃描謂詞）若被他人在快照後提交的寫入觸及且本交易有寫入 → 中止（SSI 式簡化驗證，近 PostgreSQL Serializable 的效果）。</li>
+<li>簡化：只有單值列與 <code>&gt;=</code> 謂詞掃描、無死鎖偵測（被擋者排隊）、無 SAVEPOINT、絕對值寫入（遺失更新情境中 +10 由情境寫死為寫入 110）。</li></ul></section>
+</main>
+<footer>免責聲明：教育用途模擬。各資料庫（PostgreSQL/MySQL InnoDB/SQL Server/Oracle）對同名隔離等級的實作與異常保證不完全相同；本頁採 MVCC 快照模型並已標示簡化，結論請勿直接套用到特定產品的保證文件。</footer>
+<script>
+"use strict";
+const LEVELS=["RU","RC","RR","SER"];
+const LEVEL_NAMES={RU:"Read Uncommitted",RC:"Read Committed",RR:"Repeatable Read",SER:"Serializable"};
+const ANOMALIES=[
+ {id:"dirtyRead",name:"髒讀 Dirty Read"},{id:"nonRepeatable",name:"不可重複讀 Non-repeatable Read"},
+ {id:"phantom",name:"幻讀 Phantom Read"},{id:"lostUpdate",name:"遺失更新 Lost Update"},
+ {id:"writeSkew",name:"寫偏斜 Write Skew"}];
+const INITIAL={A:100,B:100,C:50};
+const PRESETS={
+ dirty:{name:"髒讀：讀到未提交、後來被回滾的值",desc:"T1 把 A 改成 0 但未提交，T2 讀 A，然後 T1 abort。若 T2 看到 0，就是髒讀（那個值從未存在過）。",
+  steps:[["T1","begin"],["T1","write","A",0],["T2","begin"],["T2","read","A"],["T1","abort"],["T2","read","A"],["T2","commit"]]},
+ nonrep:{name:"不可重複讀：同一列讀兩次不一樣",desc:"T1 讀 A，T2 改 A 並提交，T1 再讀 A。RC 下第二次會看到新值；RR 快照下不變。",
+  steps:[["T1","begin"],["T1","read","A"],["T2","begin"],["T2","write","A",80],["T2","commit"],["T1","read","A"],["T1","commit"]]},
+ phantom:{name:"幻讀：同一謂詞掃描多出一列",desc:"T1 掃描 value>=50，T2 插入 D=60 並提交，T1 再掃描。RC 下多一列；RR 快照下不變。",
+  steps:[["T1","begin"],["T1","scan",50],["T2","begin"],["T2","insert","D",60],["T2","commit"],["T1","scan",50],["T1","commit"]]},
+ lost:{name:"遺失更新：兩邊都 +10，結果只 +10",desc:"T1、T2 都讀到 A=100，各自寫回 110（100+10）。若兩者都提交成功，最終 110 而非 120，一次更新遺失。",
+  steps:[["T1","begin"],["T1","read","A"],["T2","begin"],["T2","read","A"],["T1","write","A",110],["T1","commit"],["T2","write","A",110],["T2","commit"]]},
+ skew:{name:"寫偏斜：各自合法、合起來違反不變量",desc:"不變量 A+B>=100。T1、T2 都讀到 A+B=200，各自把自己那邊歸零。寫集合不重疊、無寫衝突，但兩者都提交後 A+B=0。",
+  steps:[["T1","begin"],["T1","read","A"],["T1","read","B"],["T2","begin"],["T2","read","A"],["T2","read","B"],
+         ["T1","write","A",0],["T2","write","B",0],["T1","commit"],["T2","commit"]]}
+};
+function stepsToText(steps){return steps.map(s=>{
+ if(s[1]==="scan")return s[0]+" scan >="+s[2];
+ if(s[1]==="write"||s[1]==="insert")return s[0]+" "+s[1]+" "+s[2]+" "+s[3];
+ if(s[1]==="read")return s[0]+" read "+s[2];
+ return s[0]+" "+s[1];}).join("\n");}
+function parseSteps(text){
+ const out=[];
+ for(const raw of String(text).split("\n")){const line=raw.trim();if(!line||line.startsWith("#"))continue;
+  const p=line.split(/\s+/);const tx=p[0],op=(p[1]||"").toLowerCase();
+  if(op==="read")out.push([tx,"read",p[2]]);
+  else if(op==="write"||op==="insert")out.push([tx,op,p[2],Number(p[3])]);
+  else if(op==="scan"){const m=line.match(/>=\s*(-?\d+(?:\.\d+)?)/);out.push([tx,"scan",m?Number(m[1]):0]);}
+  else if(["begin","commit","abort"].includes(op))out.push([tx,op]);
+  else throw new Error("無法解析步驟："+line);
+ }
+ return out;
+}
+function createEngine(level,initial){
+ if(!LEVELS.includes(level))throw new Error("unknown level "+level);
+ const rows=new Map();let commitSeq=0;
+ for(const[k,v]of Object.entries(initial||INITIAL))rows.set(k,[{value:v,tx:null,committed:true,seq:0}]);
+ const txs=new Map();const locks=new Map();const log=[];const anomalies=new Set();const prevented=[];
+ const committedWrites=[]; // {tx,key,value,seq}
+ const pending=[]; // blocked steps {step}
+ function getTx(id){if(!txs.has(id))txs.set(id,{id,state:"active",snapshotSeq:null,snapshot:null,
+   readSet:new Set(),writeSet:new Set(),reads:[],scans:[],lastReadAt:{}});return txs.get(id);}
+ function latestCommitted(key){const vs=rows.get(key)||[];for(let i=vs.length-1;i>=0;i--)if(vs[i].committed)return vs[i];return null;}
+ function ownVersion(tx,key){const vs=rows.get(key)||[];return vs.find(v=>v.tx===tx.id&&!v.committed)||null;}
+ function visible(tx,key){
+  const own=ownVersion(tx,key);if(own)return{value:own.value,dirty:false,own:true};
+  if(level==="RU"){const vs=rows.get(key)||[];const v=vs[vs.length-1];if(!v)return null;
+    return{value:v.value,dirty:!v.committed&&v.tx!==tx.id,writer:v.tx};}
+  if(level==="RC"){const v=latestCommitted(key);return v?{value:v.value,dirty:false}:null;}
+  // RR / SER snapshot
+  if(tx.snapshot&&key in tx.snapshot)return{value:tx.snapshot[key],dirty:false};
+  return null;
+ }
+ function visibleRows(tx){const out={};for(const key of rows.keys()){const v=visible(tx,key);if(v)out[key]=v.value;}
+   if((level==="RR"||level==="SER")&&tx.snapshot)for(const k of Object.keys(tx.snapshot))if(!(k in out))out[k]=tx.snapshot[k];
+   return out;}
+ function begin(tx){tx.state="active";tx.snapshotSeq=commitSeq;tx.snapshot={};
+   for(const key of rows.keys()){const v=latestCommitted(key);if(v)tx.snapshot[key]=v.value;}
+   log.push(tx.id+" BEGIN（快照 seq="+commitSeq+"）");}
+ function releaseLocks(tx){for(const[k,owner]of[...locks])if(owner===tx.id)locks.delete(k);}
+ function rollback(tx,reason){for(const[key,vs]of rows){const kept=vs.filter(v=>!(v.tx===tx.id&&!v.committed));
+   if(kept.length)rows.set(key,kept);else rows.delete(key);}
+   releaseLocks(tx);tx.state="aborted";log.push(tx.id+" ABORT"+(reason?"（"+reason+"）":""));}
+ function doCommit(tx){
+   if(level==="SER"&&tx.writeSet.size){
+     const conflict=committedWrites.find(w=>w.tx!==tx.id&&w.seq>tx.snapshotSeq&&
+       (tx.readSet.has(w.key)||tx.scans.some(s=>w.value>=s.min||(s.seen[w.key]!=null))));
+     if(conflict){prevented.push(tx.id+" commit 被 Serializable 驗證擋下（讀集合被 "+conflict.tx+" 對 "+conflict.key+" 的已提交寫入觸及）");
+       rollback(tx,"Serializable 驗證失敗");return false;}
+   }
+   commitSeq++;
+   for(const[key,vs]of rows)for(const v of vs)if(v.tx===tx.id&&!v.committed){v.committed=true;v.seq=commitSeq;
+     committedWrites.push({tx:tx.id,key,value:v.value,seq:commitSeq});}
+   releaseLocks(tx);tx.state="committed";log.push(tx.id+" COMMIT（seq="+commitSeq+"）");
+   detectWriteSkew();return true;
+ }
+ function detectWriteSkew(){
+   const done=[...txs.values()].filter(t=>t.state==="committed"&&t.writeSet.size);
+   for(let i=0;i<done.length;i++)for(let j=i+1;j<done.length;j++){const a=done[i],b=done[j];
+     const disjoint=[...a.writeSet].every(k=>!b.writeSet.has(k));
+     const aReadB=[...b.writeSet].some(k=>a.readSet.has(k));
+     const bReadA=[...a.writeSet].some(k=>b.readSet.has(k));
+     if(disjoint&&aReadB&&bReadA)anomalies.add("writeSkew");}
+ }
+ function tryWrite(tx,key,value,isInsert){
+   const holder=locks.get(key);
+   if(holder&&holder!==tx.id)return{blocked:true,holder};
+   if((level==="RR"||level==="SER")&&!isInsert){
+     const lc=latestCommitted(key);
+     if(lc&&lc.seq>tx.snapshotSeq&&lc.tx!==tx.id){
+       prevented.push(tx.id+" 對 "+key+" 的寫入被寫衝突擋下（快照後已被 "+lc.tx+" 修改並提交）");
+       rollback(tx,"寫衝突 first-committer-wins");return{aborted:true};}
+   }
+   if(isInsert&&latestCommitted(key)&&!ownVersion(tx,key)){log.push(tx.id+" INSERT "+key+" 失敗：列已存在");return{error:true};}
+   // lost update: wrote absolute value based on earlier read, other committed in between
+   if(tx.lastReadAt[key]!=null){
+     const other=committedWrites.find(w=>w.tx!==tx.id&&w.key===key&&w.seq>tx.lastReadAt[key]);
+     if(other)anomalies.add("lostUpdate");
+   }
+   locks.set(key,tx.id);tx.writeSet.add(key);
+   if(!rows.has(key))rows.set(key,[]);
+   const own=ownVersion(tx,key);
+   if(own)own.value=value;else rows.get(key).push({value,tx:tx.id,committed:false,seq:null});
+   log.push(tx.id+(isInsert?" INSERT ":" WRITE ")+key+" = "+value+"（取得 X 鎖）");
+   return{ok:true};
+ }
+ let retrying=false;
+ function execStep(step){
+   const[txId,op,a,b]=step;const tx=getTx(txId);
+   if(!retrying&&pending.some(p=>p[0]===txId)){pending.push(step);
+     log.push(txId+" "+op+" ⏸ 排在自己被擋步驟之後等待");return{blocked:true};}
+   if(tx.state==="committed"||tx.state==="aborted"){log.push(txId+" "+op+" 略過（交易已"+tx.state+"）");return{skipped:true};}
+   if(op==="begin"){if(tx.snapshotSeq==null)begin(tx);return{ok:true};}
+   if(tx.snapshotSeq==null)begin(tx); // implicit begin
+   if(op==="read"){const v=visible(tx,a);tx.readSet.add(a);
+     if(v&&v.dirty)anomalies.add("dirtyRead");
+     const prev=tx.reads.filter(r=>r.key===a).pop();
+     if(prev&&v&&prev.value!==v.value&&!tx.writeSet.has(a))anomalies.add("nonRepeatable");
+     tx.reads.push({key:a,value:v?v.value:null});tx.lastReadAt[a]=commitSeq;
+     log.push(txId+" READ "+a+" → "+(v?v.value:"（不存在）")+(v&&v.dirty?" ⚠ 未提交值（"+v.writer+"）":""));
+     return{ok:true,value:v?v.value:null};}
+   if(op==="scan"){const all=visibleRows(tx);const seen={};
+     for(const[k,val]of Object.entries(all))if(val>=a)seen[k]=val;
+     const prev=tx.scans.filter(s=>s.min===a).pop();
+     if(prev){const prevKeys=Object.keys(prev.seen).sort().join(","),keys=Object.keys(seen).sort().join(",");
+       const ownChanged=[...tx.writeSet].some(k=>prev.seen[k]!==seen[k]);
+       if(prevKeys!==keys&&!ownChanged)anomalies.add("phantom");}
+     tx.scans.push({min:a,seen});Object.keys(seen).forEach(k=>tx.readSet.add(k));
+     log.push(txId+" SCAN value>="+a+" → {"+Object.entries(seen).map(([k,v])=>k+":"+v).join(", ")+"}");
+     return{ok:true,seen};}
+   if(op==="write"||op==="insert"){const r=tryWrite(tx,a,b,op==="insert");
+     if(r.blocked){log.push(txId+" "+op.toUpperCase()+" "+a+" ⏸ 被 "+r.holder+" 的 X 鎖擋下，排隊等待");pending.push(step);return r;}
+     return r;}
+   if(op==="commit"){const ok=doCommit(tx);drainPending();return{ok};}
+   if(op==="abort"){rollback(tx);drainPending();return{ok:true};}
+   throw new Error("unknown op "+op);
+ }
+ function drainPending(){
+   let progressed=true;
+   while(progressed&&pending.length){progressed=false;
+     for(let i=0;i<pending.length;i++){const step=pending[i];
+       if(pending.slice(0,i).some(p=>p[0]===step[0]))continue; // keep per-tx order
+       const tx=getTx(step[0]);
+       if(tx.state!=="active"){pending.splice(i,1);progressed=true;break;}
+       const holder=locks.get(step[2]);
+       if(!holder||holder===step[0]){pending.splice(i,1);log.push("↻ 重試被擋步驟："+stepsToText([step]));
+         retrying=true;try{execStep(step);}finally{retrying=false;}progressed=true;break;}
+     }}
+ }
+ function table(){const out={};for(const key of[...rows.keys()].sort()){const lc=latestCommitted(key);
+   const vs=rows.get(key);const un=vs.find(v=>!v.committed);
+   out[key]={committed:lc?lc.value:null,uncommitted:un?{value:un.value,tx:un.tx}:null};}
+   return out;}
+ function finalValues(){const out={};for(const[k,v]of Object.entries(table()))if(v.committed!=null)out[k]=v.committed;return out;}
+ return{level,execStep,log:()=>log.slice(),anomalies:()=>[...anomalies],prevented:()=>prevented.slice(),
+  table,finalValues,locks:()=>Object.fromEntries(locks),pending:()=>pending.slice(),
+  txStates:()=>[...txs.values()].map(t=>({id:t.id,state:t.state,readSet:[...t.readSet],writeSet:[...t.writeSet],snapshotSeq:t.snapshotSeq}))};
+}
+function runScenario(level,steps,initial){
+ const e=createEngine(level,initial);steps.forEach(s=>e.execStep(s));
+ return{level,log:e.log(),anomalies:e.anomalies(),prevented:e.prevented(),table:e.table(),
+  final:e.finalValues(),locks:e.locks(),txStates:e.txStates(),pending:e.pending()};
+}
+// UI
+const $=id=>document.getElementById(id);let engine=null,queue=[],cursor=0;
+$("preset").innerHTML=Object.entries(PRESETS).map(([k,p])=>'<option value="'+k+'">'+p.name+"</option>").join("");
+function loadPreset(){const p=PRESETS[$("preset").value];$("presetDesc").textContent=p.desc;$("steps").value=stepsToText(p.steps);reset();}
+function reset(){engine=createEngine($("level").value);queue=parseSteps($("steps").value);cursor=0;render();}
+function render(){
+ const t=engine.table();
+ document.querySelector("#tbl tbody").innerHTML=Object.entries(t).map(([k,v])=>"<tr><td>"+k+"</td><td>"+
+  (v.committed==null?"—":v.committed)+'</td><td class="dirty">'+(v.uncommitted?v.uncommitted.value+"（"+v.uncommitted.tx+" 未提交）":"—")+"</td></tr>").join("");
+ const lk=engine.locks();$("locks").textContent=Object.keys(lk).length?Object.entries(lk).map(([k,v])=>k+" → X 鎖由 "+v+" 持有").join("；"):"（無鎖）";
+ $("txs").innerHTML=engine.txStates().map(t=>t.id+"："+t.state+"，讀{"+t.readSet.join(",")+"} 寫{"+t.writeSet.join(",")+"}").join("<br>")||"（尚未開始）";
+ $("log").textContent=engine.log().join("\n")||"（尚未執行步驟）";
+ const an=engine.anomalies();
+ $("flags").innerHTML=ANOMALIES.map(a=>'<span class="flag'+(an.includes(a.id)?" on":"")+'">'+a.name+(an.includes(a.id)?" 發生！":"")+"</span>").join("");
+ $("verdict").textContent="等級 "+LEVEL_NAMES[$("level").value]+"；已執行 "+cursor+"/"+queue.length+" 步。"+
+  (an.length?"偵測到異常："+an.join(", ")+"。":"目前未偵測到異常。")+
+  (engine.prevented().length?" 被擋下："+engine.prevented().join("；"):"");
+}
+function stepOnce(){if(cursor<queue.length){engine.execStep(queue[cursor++]);render();}}
+$("preset").addEventListener("change",loadPreset);$("level").addEventListener("change",reset);
+$("reset").addEventListener("click",reset);$("step").addEventListener("click",stepOnce);
+$("runAll").addEventListener("click",()=>{while(cursor<queue.length)engine.execStep(queue[cursor++]);render();});
+$("compare").addEventListener("click",()=>{const steps=parseSteps($("steps").value);
+ $("compareOut").innerHTML="<table><thead><tr><th>等級</th><th>異常</th><th>被擋下</th><th>最終已提交表</th></tr></thead><tbody>"+
+  LEVELS.map(l=>{const r=runScenario(l,steps);return "<tr><td>"+LEVEL_NAMES[l]+"</td><td>"+
+   (r.anomalies.length?r.anomalies.join(", "):"無")+"</td><td>"+(r.prevented.length?"是":"否")+"</td><td>"+
+   Object.entries(r.final).map(([k,v])=>k+"="+v).join(", ")+"</td></tr>";}).join("")+"</tbody></table>";});
+window.__app={createEngine,runScenario,parseSteps,stepsToText,PRESETS,LEVELS,LEVEL_NAMES,ANOMALIES,INITIAL,
+ getEngine:()=>engine,reset,stepOnce};
+loadPreset();
+</script>
+</body>
+</html>
